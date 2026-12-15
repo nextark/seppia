@@ -71,13 +71,13 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
         checkpoint_ids_.size() <= n &&
         std::equal(checkpoint_ids_.begin(), checkpoint_ids_.end(), ids.begin());
 
-    const std::size_t live_matched =
-        can_extend ? tokens_in_state_.size() : (can_checkpoint ? checkpoint_ids_.size() : 0);
-
     std::optional<tier::PrefixMatch> parked_match;
     if (store_ != nullptr) {
-        const int min_tokens = std::max(min_park_tokens_, static_cast<int>(live_matched) + 1);
-        parked_match = store_->find_prefix(ids, min_tokens);
+        // Restore-path invariant: the parked entry's token layout equals the prior
+        // prefix on a returning turn, so gate the search at min_park_tokens. The
+        // old max(min_park_tokens, live_matched + 1) made that entry lose the match
+        // and release the turn to a full re-prefill; live/checkpoint wins first.
+        parked_match = store_->find_prefix(ids, min_park_tokens_);
     }
 
     int start = 0;
