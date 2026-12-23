@@ -1464,6 +1464,71 @@ void test_probe_to_plan_auto_vision_no_charge() {
     SEPPIA_TEST_EQ(plan.ple_host_ram_bytes, fp.aux_mmap_bytes);
 }
 
+// Regression guard for decode collapse #2: mirror spread starves the PLE UVA pin (BF16 embedding).
+// The planner must reserve aux_mmap_bytes + pin headroom out of elastic_host_cap and charge the
+// PLE pin against rem_pin_cap, mirroring the runtime check_pin_headroom_with_trim layout budget.
+void test_elastic_moe_mirror_ple_starvation_regression() {
+    const std::array<gpu::DeviceSnapshot, 1> devs{make_dev(0, 24, 23, false, false, true)};
+    gpu::HostSnapshot host = make_host(64, 20, false);
+    host.pin_limit_bytes = 22528 * k_mib;
+    host.has_pin_limit_override = true;
+
+    gpu::ModelFootprint fp{};
+    fp.static_dense_bytes = 2880 * k_mib;
+    fp.lm_head_bytes = 200 * k_mib;
+    fp.drafter_bytes = 300 * k_mib;
+    fp.embed_bytes = 480 * k_mib;
+    fp.aux_mmap_bytes = 11520258048;  // real PLE embedding size for this model
+    fp.has_slot_checkpoints = true;
+    fp.bytes_per_checkpoint = 8 * k_mib;
+    fp.supports_nvme_experts = false;
+    fp.supports_mmap_experts = false;
+    fp.vmm_plane_overhead_per_layer_bytes = 2 * k_mib;
+    fp.default_kv_format = kv::Format::fp8;
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        fp.kv_fallback[i] = kv::Format::fp8;
+    }
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 170 * 1024, 0};
+    fp.moe_layers.reserve(40);
+    for (int l = 0; l < 40; ++l) {
+        fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+            .layer = l,
+            .experts = 256,
+            .top_k = 8,
+            .expert_slab_bytes = 1980851,
+            .size_class_id = 0,
+        });
+    }
+
+    gpu::PlanRequest req{};
+    req.kv_format = kv::Format::fp8;
+    req.is_kv_format_explicit = true;
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+    req.kv_grow = true;
+    req.is_embed_host = true;
+    req.vision_mode = gpu::VisionMode::resident;  // the unit runs `--vision on`
+    req.is_vision_explicit = true;
+    req.has_drafter = true;
+    req.max_decode_m = 8;
+    req.ple_io = PleIoPreference::auto_pick;
+    req.reclaim_bytes = {{0, 1500 * k_mib}};  // the unit's --plan-reclaim, inside the collapse window
+
+    const auto plan = gpu::plan_memory(devs, host, fp, req);
+    assert_plan_conservation(plan, devs, fp);
+    SEPPIA_TEST_CHECK(plan.is_feasible);
+    SEPPIA_TEST_CHECK(!plan.has_spilled_experts);
+    int host_backed = 0;
+    for (const auto& lp : plan.expert_layers) {
+        if (lp.ram_slots > 0) ++host_backed;
+    }
+    // The PLE table keeps its host-resident (UVA-pinned) budget and the mirror set stays small
+    // enough to leave the PLE embedding plus pin headroom inside the host pin budget.
+    SEPPIA_TEST_EQ(plan.resolved_ple_io, PleIoPreference::ram);
+    SEPPIA_TEST_EQ(plan.ple_host_ram_bytes, fp.aux_mmap_bytes);
+    SEPPIA_TEST_CHECK(host_backed <= 20);
+    SEPPIA_TEST_CHECK(plan.expert_ram_bytes < 9 * k_gib);
+}
+
 void test_external_drafter_path_probing() {
     test::TempDir tmp("seppia_ext_drafter_plan");
     const auto q4_gguf = tmp.child("qwen4_meta.gguf");
@@ -3417,6 +3482,7 @@ int main() {
         test_extreme_low_vram_decode_m();
         test_ple_io_modes_planning();
         test_fixed_ctx_moe_ple_host_starvation_regression();
+        test_elastic_moe_mirror_ple_starvation_regression();
         test_probe_vision_charge_explicit_only();
         test_probe_to_plan_auto_vision_no_charge();
         test_external_drafter_path_probing();

@@ -1397,8 +1397,13 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                 (req.kv_host_mode == tier::HostMode::auto_size && !primary.is_unified_memory)
                     ? std::min(moe_host_cap / 4u, 2 * k_gib)
                     : std::size_t{0};
+            const std::size_t ple_host_reserve =
+                (fp.aux_mmap_bytes > 0 && !primary.is_unified_memory &&
+                 (req.ple_io == PleIoPreference::auto_pick || req.ple_io == PleIoPreference::ram))
+                    ? vram::sat_add(fp.aux_mmap_bytes, host.pin_headroom_bytes)
+                    : std::size_t{0};
             const std::size_t elastic_host_cap =
-                vram::sat_sub(moe_host_cap, elastic_kv_host_reserve);
+                vram::sat_sub(vram::sat_sub(moe_host_cap, elastic_kv_host_reserve), ple_host_reserve);
             if (!primary.is_unified_memory && elastic_host_cap > 0) {
                 const std::size_t layer_vmm_oh = spilled_layer_vmm_overhead_bytes(fp);
                 std::vector<std::size_t> cand_indices;
@@ -1871,7 +1876,8 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
             plan.resolved_ple_io = PleIoPreference::mmap;
             plan.ple_host_ram_bytes = 0;
         } else {
-            if (!primary.is_unified_memory && fp.aux_mmap_bytes <= rem_pin_cap) {
+            if (!primary.is_unified_memory &&
+                vram::sat_add(fp.aux_mmap_bytes, host.pin_headroom_bytes) <= rem_pin_cap) {
                 plan.resolved_ple_io = PleIoPreference::ram;
                 plan.ple_host_ram_bytes = fp.aux_mmap_bytes;
                 rem_pin_cap -= fp.aux_mmap_bytes;
