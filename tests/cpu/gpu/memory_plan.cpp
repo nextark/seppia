@@ -1279,6 +1279,191 @@ void test_ple_io_modes_planning() {
     }
 }
 
+// Regression guard for the seppia-4090 decode collapse: the phantom vision VRAM charge.
+//
+// v0.8.3's probe auto-discovered the mmproj GGUF next to the model and charged its file size
+// (861 MiB for the real mmproj-BF16.gguf) as VRAM-resident static, even though the runtime loads
+// the auto-discovered mmproj to pageable host RAM with only opportunistic VRAM promotion
+// (vit_merger.cpp). The live unit runs `--vision on` (mode only, no path), so
+// is_vision_explicit=true and the planner's auto-downgrade path cannot fire: the +861 MiB phantom
+// knocked the all-or-nothing resident MoE path off the cliff, the full spill's ~19 GiB host MoE
+// exhausted the 22 GiB pin budget and starved the ~10.7 GiB PLE to mmap -> SSD decode collapse.
+//
+// The two halves below pin both sides of the fix on a replica of the real unit geometry
+// (40x256 MoE, 24 GiB card with ~23 GiB free, 22 GiB host pin cap, fp8 KV at 262144 fixed ctx):
+//   CHARGED  - the footprint still carries the phantom charge (set directly, as a real
+//              pre-fix probe would have): the collapse signature must reproduce exactly.
+//              Documents the bug; passes in both worlds because the fix only changes probe
+//              accounting (footprint.h) and never a footprint whose vision_bytes is set.
+//   UNCHARGED- the probe no longer charges the auto-discovered mmproj (v0.8.2 accounting): the
+//              target layout must come out - no spill, PLE host-resident.
+void test_fixed_ctx_moe_ple_host_starvation_regression() {
+    // 4090-class card: ~23 GiB free VRAM, 22 GiB host pin cap (SEPPIA_HOST_PIN_LIMIT_MB=22528).
+    const std::array<gpu::DeviceSnapshot, 1> devs{make_dev(0, 24, 23, false, false, true)};
+    gpu::HostSnapshot host = make_host(32, 28, false);
+    host.pin_limit_bytes = 22 * k_gib;
+    host.has_pin_limit_override = true;
+
+    // qwen4-35B-A3B class: 40 MoE layers x 256 experts, no NVMe expert tier, and a ~10.7 GiB PLE
+    // embedding (aux_mmap_bytes) that wants to be host-resident. The real unit's planner static is
+    // 3199 MiB (static_dense + lm_head + drafter) and its expert slabs are ~1.88 MiB/expert
+    // (19244 MiB total over 40x256). static_dense=2668 MiB + 200 lm_head + 300 drafter = 3168 MiB
+    // and 1924 KiB slabs reproduce that geometry within ~1%; the small static trim is what lets
+    // the resident-path elastic KV gate (starves_pool) pass on a 23 GiB-free card.
+    gpu::ModelFootprint fp =
+        make_moe_footprint(40, 256, 8, 1924 * k_kib, 2668 * k_mib, 480 * k_mib);
+    fp.aux_mmap_bytes = 11520258048;  // real PLE embedding size for this model
+    fp.supports_nvme_experts = false;
+
+    gpu::PlanRequest req{};
+    req.kv_format = kv::Format::fp8;
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+    req.kv_grow = true;
+    req.is_embed_host = true;
+    req.vision_mode = gpu::VisionMode::resident;  // the unit runs `--vision on`
+    req.is_vision_explicit = true;                // mode override => explicit, no auto-downgrade
+    req.has_drafter = true;
+    req.max_decode_m = 8;
+    req.ple_io = PleIoPreference::auto_pick;      // the unit passes no --ple-io
+
+    // CHARGED: the real mmproj-BF16.gguf file size charged as phantom VRAM-resident static.
+    fp.vision_bytes = 902822144;
+    fp.vision_dynamic_peak_bytes = 902822144 + (128 << 20);
+    const auto charged = gpu::plan_memory(devs, host, fp, req);
+    assert_plan_conservation(charged, devs, fp);
+    // Collapse signature: the resident path fails, every expert spills to host, the ~19 GiB host
+    // MoE exhausts the pin budget and the PLE auto-resolves to mmap (SSD decode).
+    SEPPIA_TEST_CHECK(charged.is_feasible);  // spilled plans are feasible
+    SEPPIA_TEST_CHECK(charged.has_spilled_experts);
+    SEPPIA_TEST_EQ(charged.resolved_ple_io, PleIoPreference::mmap);
+    SEPPIA_TEST_CHECK(charged.expert_ram_bytes > 10 * k_gib);
+
+    // UNCHARGED: v0.8.2 accounting - the auto-discovered mmproj is not charged as VRAM static.
+    fp.vision_bytes = 0;
+    fp.vision_dynamic_peak_bytes = 0;
+    const auto uncharged = gpu::plan_memory(devs, host, fp, req);
+    assert_plan_conservation(uncharged, devs, fp);
+    // Target layout: every MoE layer stays resident in VRAM (no spill), the PLE keeps its full
+    // host-resident budget, and the host MoE footprint stays small (elastic host mirror only).
+    for (std::size_t i = 0; i < uncharged.expert_layers.size(); ++i) {
+        SEPPIA_TEST_EQ(uncharged.expert_layers[i].primary_vram_slots,
+                       fp.moe_layers[i].experts);
+    }
+    SEPPIA_TEST_CHECK(!uncharged.has_spilled_experts);
+    SEPPIA_TEST_EQ(uncharged.resolved_ple_io, PleIoPreference::ram);
+    SEPPIA_TEST_EQ(uncharged.ple_host_ram_bytes, fp.aux_mmap_bytes);
+    SEPPIA_TEST_CHECK(uncharged.expert_ram_bytes < 6 * k_gib);
+}
+
+// Probe-level guard for the phantom vision charge (v0.8.2 accounting): the footprint may only
+// charge an explicitly-provided vision path. An mmproj GGUF sitting next to the model must NOT be
+// auto-discovered and charged as VRAM-resident static - the runtime loads the auto-discovered
+// mmproj to pageable host RAM with opportunistic promotion (vit_merger.cpp), so charging it here
+// is phantom VRAM that collapses the resident MoE path (see the regression test above).
+void test_probe_vision_charge_explicit_only() {
+    test::TempDir tmp("seppia_probe_vision_charge");
+    const auto model_gguf = tmp.child("model.gguf");
+    write_synthetic_qwen4_gguf(model_gguf);
+    // A second GGUF whose filename matches the mmproj auto-discovery pattern and whose single
+    // tensor matches is_vision_tensor_name ("visual.*"). Exact file size does not matter here:
+    // the explicit-path assertions compare against the file's actual size.
+    const auto mmproj_gguf = tmp.child("model-mmproj-BF16.gguf");
+    {
+        test::GgufWriter w;
+        w.header(1, 2);
+        w.kv_str("general.architecture", "qwen4exp");
+        w.kv_u32("qwen4exp.block_count", 1);
+        const std::vector<uint16_t> vis_vals(64, std::uint16_t{0});
+        w.add_bf16_tensor("visual.weight", {64}, std::span(vis_vals));
+        w.emit_tensors(32);
+        w.write_to(mmproj_gguf);
+    }
+    const std::size_t mmproj_bytes = std::filesystem::file_size(mmproj_gguf);
+
+    const models::DetectedModel det = models::detect_model(model_gguf);
+    models::FootprintProbeInput in{};
+    in.model_path = model_gguf;
+    in.profile = gpu::pick(make_dev(0, 24, 22).facts, gpu::Preset::auto_pick, {}, det.config);
+
+    // No vision path: the mmproj next to the model must stay uncharged.
+    const gpu::ModelFootprint fp_no_vis = models::probe_footprint(det, in);
+    SEPPIA_TEST_EQ(fp_no_vis.vision_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(fp_no_vis.vision_dynamic_peak_bytes, std::size_t{0});
+
+    // Explicit vision path: the file size is charged, plus the 128 MiB dynamic peak headroom.
+    in.vision_path = mmproj_gguf;
+    const gpu::ModelFootprint fp_vis = models::probe_footprint(det, in);
+    SEPPIA_TEST_EQ(fp_vis.vision_bytes, mmproj_bytes);
+    SEPPIA_TEST_EQ(fp_vis.vision_dynamic_peak_bytes, mmproj_bytes + (128 << 20));
+}
+
+// End-to-end probe->plan guard for the phantom vision charge: with an mmproj GGUF beside the
+// model and `--vision on` (mode only, no explicit path), the probe must not charge the mmproj as
+// VRAM static (pre-fix the probe set vision_bytes = mmproj file size, failing this test), and
+// the plan that follows must reproduce the v0.8.2 target layout - no spill, PLE host-resident.
+void test_probe_to_plan_auto_vision_no_charge() {
+    test::TempDir tmp("seppia_probe_to_plan_vision");
+    const auto model_gguf = tmp.child("model.gguf");
+    write_synthetic_qwen4_gguf(model_gguf);
+    // mmproj sized exactly like the real mmproj-BF16.gguf (902822144 B). GgufWriter lays the
+    // file out as pad32(header + KV + tensor descriptor) followed by the 32-byte-aligned bf16
+    // payload, so the element count is chosen so the total lands exactly on the target.
+    constexpr std::size_t k_target_bytes = 902822144;
+    const auto mmproj_gguf = tmp.child("model-mmproj-BF16.gguf");
+    {
+        test::GgufWriter w;
+        w.header(1, 2);
+        w.kv_str("general.architecture", "qwen4exp");
+        w.kv_u32("qwen4exp.block_count", 1);
+        // Descriptor for one 1-D bf16 tensor named "visual.weight": 8 (name len) + 13 (name) +
+        // 4 (ndim) + 8 (ne[0]) + 4 (type) + 8 (offset) = 45 B. With header+KV = 107 B the data
+        // section starts at pad32(107 + 45) = 160 B, so the payload must be k_target - 160 =
+        // 902821984 B = 451410992 bf16 elements (32-byte aligned; no trailing pad).
+        const std::size_t n_elems = (k_target_bytes - 160) / 2;
+        std::vector<uint16_t> vis_vals(n_elems, std::uint16_t{0});
+        w.add_bf16_tensor("visual.weight", {n_elems}, std::span(vis_vals));
+        w.emit_tensors(32);
+        w.write_to(mmproj_gguf);
+    }
+    SEPPIA_TEST_EQ(std::filesystem::file_size(mmproj_gguf), k_target_bytes);
+
+    const models::DetectedModel det = models::detect_model(model_gguf);
+    models::FootprintProbeInput in{};
+    in.model_path = model_gguf;
+    in.profile = gpu::pick(make_dev(0, 24, 23).facts, gpu::Preset::auto_pick, {}, det.config);
+    in.has_drafter = true;
+    gpu::ModelFootprint fp = models::probe_footprint(det, in);
+    // The probe must not charge the auto-discovered mmproj.
+    SEPPIA_TEST_EQ(fp.vision_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(fp.vision_dynamic_peak_bytes, std::size_t{0});
+
+    // Plan with the unit's real request shape. The synthetic probe yields no PLE embedding, so
+    // override aux to the real value to exercise the PLE host-reservation path.
+    fp.aux_mmap_bytes = 11520258048;
+    const std::array<gpu::DeviceSnapshot, 1> devs{make_dev(0, 24, 23, false, false, true)};
+    gpu::HostSnapshot host = make_host(32, 28, false);
+    host.pin_limit_bytes = 22 * k_gib;
+    host.has_pin_limit_override = true;
+
+    gpu::PlanRequest req{};
+    req.kv_format = kv::Format::fp8;
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+    req.kv_grow = true;
+    req.is_embed_host = true;
+    req.vision_mode = gpu::VisionMode::resident;  // `--vision on`
+    req.is_vision_explicit = true;
+    req.has_drafter = true;
+    req.max_decode_m = 8;
+    req.ple_io = PleIoPreference::auto_pick;
+
+    const auto plan = gpu::plan_memory(devs, host, fp, req);
+    assert_plan_conservation(plan, devs, fp);
+    SEPPIA_TEST_CHECK(plan.is_feasible);
+    SEPPIA_TEST_CHECK(!plan.has_spilled_experts);
+    SEPPIA_TEST_EQ(plan.resolved_ple_io, PleIoPreference::ram);
+    SEPPIA_TEST_EQ(plan.ple_host_ram_bytes, fp.aux_mmap_bytes);
+}
+
 void test_external_drafter_path_probing() {
     test::TempDir tmp("seppia_ext_drafter_plan");
     const auto q4_gguf = tmp.child("qwen4_meta.gguf");
@@ -3231,6 +3416,9 @@ int main() {
         test_low_host_ram_fail_closed();
         test_extreme_low_vram_decode_m();
         test_ple_io_modes_planning();
+        test_fixed_ctx_moe_ple_host_starvation_regression();
+        test_probe_vision_charge_explicit_only();
+        test_probe_to_plan_auto_vision_no_charge();
         test_external_drafter_path_probing();
         test_vram_budget_below_static_and_ctx_overhead();
         test_wave2c_hybrid_spill_mode_and_weighted_slots();

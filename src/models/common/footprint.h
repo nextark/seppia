@@ -596,17 +596,16 @@ inline gpu::ModelFootprint probe_standard_footprint(
             use_pruned_unembed);
     }
 
-    if (fp.vision_bytes == 0) {
-        std::optional<std::filesystem::path> eff_vision = vision_path;
-        if ((!eff_vision.has_value() || eff_vision->empty()) && !model_path.empty()) {
-            eff_vision = find_mmproj_gguf(model_path);
-        }
-        if (eff_vision.has_value() && !eff_vision->empty()) {
-            std::error_code ec;
-            if (std::filesystem::is_regular_file(*eff_vision, ec) && !ec) {
-                fp.vision_bytes =
-                    static_cast<std::size_t>(std::filesystem::file_size(*eff_vision, ec));
-            }
+    // Only an explicitly-provided vision path is charged as VRAM-resident static (v0.8.2
+    // accounting). An auto-discovered mmproj GGUF is loaded to pageable host RAM at runtime with
+    // only opportunistic VRAM promotion (vision/vit_merger.cpp), so charging its file size here
+    // would be phantom VRAM that can collapse the resident MoE path. find_mmproj_gguf stays
+    // defined for the nemochonk/muse_glimmer runtime lookups; it is just not used for planning.
+    if (vision_path.has_value() && !vision_path->empty() && fp.vision_bytes == 0) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(*vision_path, ec) && !ec) {
+            fp.vision_bytes =
+                static_cast<std::size_t>(std::filesystem::file_size(*vision_path, ec));
         }
     }
     if (fp.vision_bytes > 0) {
