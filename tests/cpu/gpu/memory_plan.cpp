@@ -1529,6 +1529,72 @@ void test_elastic_moe_mirror_ple_starvation_regression() {
     SEPPIA_TEST_CHECK(plan.expert_ram_bytes < 9 * k_gib);
 }
 
+// RED-GREEN regression: full-resident admission fails narrowly on a fixed-ctx + kv_grow
+// request (38/40 layers resident). The planner must fall back to a PLE-and-spill-aware
+// bounded-elastic mirror set instead of the full-spill path that starves the PLE UVA pin.
+// Fixture: 24 GiB card, 23 GiB free, 64 GiB host with 22 GiB available and a 22 GiB
+// pin limit (the unit's SEPPIA_HOST_PIN_LIMIT_MB=22528); 40 MoE layers x 256
+// experts, 1924 KiB slabs (~481 MiB host need per layer, ~19 GiB total across all
+// 40 layers).
+// At this point try_full_resident_moe leaves 2 layers unplaced, the resident-elastic
+// admission trigger fires, and the fallback must produce a bounded mirror set with
+// PLE io=ram and a bounded expert mirror footprint.
+void test_resident_fail_bounded_elastic_ple_coresident() {
+    const std::array<gpu::DeviceSnapshot, 1> devs{make_dev(0, 24, 23, false, false, true)};
+    gpu::HostSnapshot host = make_host(64, 22, false);
+    host.pin_limit_bytes = 22528 * k_mib;
+    host.has_pin_limit_override = true;
+
+    gpu::ModelFootprint fp = make_moe_footprint(40, 256, 8, 1924 * k_kib, 2668 * k_mib, 480 * k_mib);
+    fp.aux_mmap_bytes = 11520258048;  // real PLE embedding size for this model
+    fp.vmm_plane_overhead_per_layer_bytes = 2 * k_mib;
+    fp.supports_nvme_experts = false;
+    fp.supports_mmap_experts = false;
+    fp.vision_bytes = 861 * k_mib;
+    fp.vision_dynamic_peak_bytes = 0;
+
+    gpu::PlanRequest req{};
+    req.kv_format = kv::Format::fp8;
+    req.is_kv_format_explicit = true;
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+    req.kv_grow = true;
+    req.is_embed_host = true;
+    req.vision_mode = gpu::VisionMode::resident;  // the unit runs `--vision on`
+    req.is_vision_explicit = true;
+    req.has_drafter = true;
+    req.max_decode_m = 8;
+    req.ple_io = PleIoPreference::auto_pick;
+    // Trigger world: fixed ctx + host-KV tier NOT auto-derived (the unit runs --kv-host-budget
+    // off => HostMode::disabled), so the bounded-elastic fallback is not deferring to the
+    // auto-derived host-KV budget coupling.
+    req.kv_host_mode = tier::HostMode::disabled;
+    req.max_batch_slots = 64;
+    req.is_max_batch_explicit = false;
+
+    const auto plan = gpu::plan_memory(devs, host, fp, req);
+    assert_plan_conservation(plan, devs, fp);
+    SEPPIA_TEST_CHECK(plan.is_feasible);
+
+    // Bounded-elastic fallback shape: the bounded mirror set (elastic layers) plus the small
+    // number of layers that miss full-resident admission stay host-backed, and the PLE table
+    // keeps its pinned host-resident (UVA) budget instead of collapsing to mmap/SSD.
+    int host_backed = 0;
+    int elastic = 0;
+    for (const auto& lp : plan.expert_layers) {
+        if (lp.ram_slots > 0) ++host_backed;
+        if (lp.is_elastic) ++elastic;
+    }
+    SEPPIA_TEST_CHECK(elastic >= 1);
+    // The PLE UVA pin is fed: the expert mirror footprint stays well under the pin budget so
+    // the ~10.7 GiB PLE embedding resolves to host-resident RAM (HEAD collapses it to mmap).
+    SEPPIA_TEST_CHECK(plan.expert_ram_bytes < 9 * k_gib);
+    SEPPIA_TEST_EQ(plan.resolved_ple_io, PleIoPreference::ram);
+    SEPPIA_TEST_EQ(plan.ple_host_ram_bytes, fp.aux_mmap_bytes);
+    // The bounded mirror set stays small: only the layers that miss full-resident admission
+    // plus the elastic mirrors are host-backed (a bounded set, not the full 40-layer spill).
+    SEPPIA_TEST_CHECK(host_backed <= 12);
+}
+
 void test_external_drafter_path_probing() {
     test::TempDir tmp("seppia_ext_drafter_plan");
     const auto q4_gguf = tmp.child("qwen4_meta.gguf");
@@ -3483,6 +3549,7 @@ int main() {
         test_ple_io_modes_planning();
         test_fixed_ctx_moe_ple_host_starvation_regression();
         test_elastic_moe_mirror_ple_starvation_regression();
+        test_resident_fail_bounded_elastic_ple_coresident();
         test_probe_vision_charge_explicit_only();
         test_probe_to_plan_auto_vision_no_charge();
         test_external_drafter_path_probing();
