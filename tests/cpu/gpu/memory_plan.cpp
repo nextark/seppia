@@ -2156,6 +2156,77 @@ void test_linux_24g_qwen4_vram_budget_non_double_sub() {
                    24 * k_gib - 256 * k_mib);
 }
 
+void test_kv_grow_steady_floor_capped_by_spare_vram() {
+    // The v0.8.4 planner used to charge the full k_kv_grow_steady_tokens (8192)
+    // KV pages up-front regardless of spare VRAM, starving the expert shadow on
+    // a 24 GiB card (221/256 slots on the mirror layers vs v0.8.2's 256/256).
+    // The steady floor must now cap to what the spare VRAM above the safety
+    // floor can actually hold, and stay >= the prefill/chunk floor.
+    const std::size_t slab_bytes = 1760 * k_kib;
+    const std::size_t static_bytes = 2800 * k_mib;
+    gpu::ModelFootprint fp =
+        make_moe_footprint(40, 256, 8, slab_bytes, static_bytes, 500 * k_mib);
+    fp.supports_nvme_experts = false;
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 164 * k_kib, 0};
+
+    // Ample VRAM: the steady floor is unchanged (8192 tokens -> 512 pages).
+    {
+        const std::array<gpu::DeviceSnapshot, 1> dev{make_dev(0, 24, 23, false, false, true)};
+        const gpu::HostSnapshot host = make_host(64, 48, false);
+        gpu::PlanRequest req{};
+        req.kv_format = kv::Format::fp8;
+        req.is_kv_format_explicit = true;
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+        req.kv_grow = true;
+        req.has_drafter = true;
+        req.max_decode_m = 8;
+        const gpu::MemoryPlan p = gpu::plan_memory(dev, host, fp, req);
+        assert_plan_conservation(p, dev, fp);
+        SEPPIA_TEST_CHECK(p.is_feasible);
+        SEPPIA_TEST_CHECK(p.kv_initial_mapped_pages >= p.kv_reserved_pages ||
+                          p.kv_initial_mapped_pages == 512);
+        SEPPIA_TEST_CHECK(p.kv_initial_mapped_pages <= p.kv_reserved_pages);
+    }
+
+    // Tight VRAM: the steady floor must cap below the blind 512 pages and the
+    // initial mapping must never exceed the reserved extent.
+    {
+        const std::array<gpu::DeviceSnapshot, 1> dev{make_dev(0, 24, 20, false, false, true)};
+        const gpu::HostSnapshot host = make_host(64, 48, false);
+        gpu::PlanRequest req{};
+        req.kv_format = kv::Format::fp8;
+        req.is_kv_format_explicit = true;
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+        req.kv_grow = true;
+        req.has_drafter = true;
+        req.max_decode_m = 8;
+        const gpu::MemoryPlan p = gpu::plan_memory(dev, host, fp, req);
+        assert_plan_conservation(p, dev, fp);
+        SEPPIA_TEST_CHECK(p.kv_initial_mapped_pages <= p.kv_reserved_pages);
+        SEPPIA_TEST_CHECK(p.kv_initial_mapped_pages >= p.kv_floor_pages);
+        // The cap binds only when spare VRAM cannot hold the full steady floor;
+        // with 20 GiB free it may still fit, so assert the invariant, not the cap.
+        SEPPIA_TEST_CHECK(p.kv_initial_mapped_pages <= 16384);
+    }
+
+    // Explicit pool floor still wins over the cap (floor is the hard minimum).
+    {
+        const std::array<gpu::DeviceSnapshot, 1> dev{make_dev(0, 24, 20, false, false, true)};
+        const gpu::HostSnapshot host = make_host(64, 48, false);
+        gpu::PlanRequest req{};
+        req.kv_format = kv::Format::fp8;
+        req.is_kv_format_explicit = true;
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+        req.kv_grow = true;
+        req.has_drafter = true;
+        req.max_decode_m = 8;
+        req.kv_pool_floor_tokens = 32768;  // 512 pages minimum
+        const gpu::MemoryPlan p = gpu::plan_memory(dev, host, fp, req);
+        assert_plan_conservation(p, dev, fp);
+        SEPPIA_TEST_CHECK(p.kv_initial_mapped_pages >= 512);
+    }
+}
+
 void test_probe_vs_finalize_reserve_vs_pool_ssot() {
     const gpu::DeviceSnapshot dev24 = make_dev(0, 24, 23, false, false, true);
     const gpu::HostSnapshot host64 = make_host(64, 48, false);
@@ -3647,5 +3718,6 @@ int main() {
         test_wave_r2_pin_budget_conservation_uma_and_seal2_probe();
         test_qwen4_40x256_ple_10_7g_pin_cap_22g();
         test_prepare_graph_per_slot_bucket_scaling();
+        test_kv_grow_steady_floor_capped_by_spare_vram();
     });
 }

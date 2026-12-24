@@ -801,9 +801,29 @@ struct PlannerState {
         const int floor_tokens = std::max(prefill_chunk, request.kv_pool_floor_tokens);
         plan.kv_floor_pages =
             is_growing ? to_pages(std::min(ctx_tokens, floor_tokens)) : plan.kv_reserved_pages;
+        // The KV-grow steady floor used to be blind: max(floor, k_kv_grow_steady_tokens)
+        // pages were charged up-front even when the spare VRAM could not cover them,
+        // stealing the expert-shadow budget the old elastic planner sized from free VRAM
+        // (it started at 128 pages and grew). Cap the steady floor to the pages the
+        // spare VRAM can actually hold above the safety floor; the grow/shrink path
+        // reclaims the rest. This keeps the expert shadow at full geometry on a small card.
+        int steady_tokens = k_kv_grow_steady_tokens;
+        {
+            const auto& device_acc = find_account(observed, primary_resource);
+            const std::size_t spare = vram::sat_sub(device_acc.free_bytes, device_acc.floor_bytes);
+            const std::size_t page_bytes = kv_extent_bytes(plan.kv_layout, 1);
+            const std::size_t steady_bytes =
+                page_bytes > 0 ? checked::mul(page_bytes, to_pages(std::min(ctx_tokens, steady_tokens))) : 0;
+            if (page_bytes > 0 && steady_bytes > spare) {
+                steady_tokens = std::max(
+                    floor_tokens,
+                    static_cast<int>(checked::narrow<std::size_t>(checked::mul(
+                        spare / page_bytes, static_cast<std::size_t>(plan.kv_layout.page_tokens)))));
+            }
+        }
         plan.kv_initial_mapped_pages =
             is_growing
-                ? to_pages(std::min(ctx_tokens, std::max(floor_tokens, k_kv_grow_steady_tokens)))
+                ? to_pages(std::min(ctx_tokens, std::max(floor_tokens, steady_tokens)))
                 : plan.kv_reserved_pages;
         const std::size_t initial_kv_bytes = kv_extent_bytes(plan.kv_layout, plan.kv_initial_mapped_pages);
         const std::size_t reserved_kv_bytes = kv_extent_bytes(plan.kv_layout, plan.kv_reserved_pages);
