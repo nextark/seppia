@@ -1442,8 +1442,19 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                     const std::size_t raw_spare = vram::sat_sub(res_kv_avail_now, upfront_kv_bytes);
                     const std::size_t target_floor = std::max(min_pool_floor, pool_headroom);
                     const std::size_t pool_need = vram::sat_add(upfront_kv_bytes, target_floor);
+                    // PLE-world covered-gate: the pool_need subtraction strangles spare_above to
+                    // ~0 exactly when res_kv_avail sits just above pool_need, breaking the
+                    // candidate loop before it can COVER (the live collapse: res_kv_avail=302M,
+                    // pool_need=298M => spare=3M < layer_vmm_oh=4M => covered=0 => spill). The
+                    // cover RECLAIMS expert VRAM (cand_reclaim > cand_vmm_oh) and preserves the
+                    // pool floor, so the subtraction is redundant when the gate is covering. In
+                    // the PLE world (min-cover break bounds the candidate set) use raw_spare
+                    // (v0.8.2 semantics); the no-PLE world keeps the #483 pool-floor protection.
                     const std::size_t spare_above_upfront =
-                        (res_kv_avail_now >= pool_need) ? (res_kv_avail_now - pool_need) : raw_spare;
+                        (ple_host_reserve > 0)
+                            ? raw_spare
+                            : ((res_kv_avail_now >= pool_need) ? (res_kv_avail_now - pool_need)
+                                                               : raw_spare);
                     const std::size_t explicit_spec_spread_reserve =
                         (req.is_max_batch_explicit && extra_explicit_slots > 0 && req.has_drafter)
                             ? std::min<std::size_t>(std::size_t{128} << 20,
@@ -1571,8 +1582,19 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                     const std::size_t raw_spare = vram::sat_sub(res_kv_avail_now, upfront_kv_bytes);
                     const std::size_t target_floor = std::max(min_pool_floor, pool_headroom);
                     const std::size_t pool_need = vram::sat_add(upfront_kv_bytes, target_floor);
+                    // PLE-world covered-gate: the pool_need subtraction strangles spare_above to
+                    // ~0 exactly when res_kv_avail sits just above pool_need, breaking the
+                    // candidate loop before it can COVER (the live collapse: res_kv_avail=302M,
+                    // pool_need=298M => spare=3M < layer_vmm_oh=4M => covered=0 => spill). The
+                    // cover RECLAIMS expert VRAM (cand_reclaim > cand_vmm_oh) and preserves the
+                    // pool floor, so the subtraction is redundant when the gate is covering. In
+                    // the PLE world (min-cover break bounds the candidate set) use raw_spare
+                    // (v0.8.2 semantics); the no-PLE world keeps the #483 pool-floor protection.
                     const std::size_t spare_above_upfront =
-                        (res_kv_avail_now >= pool_need) ? (res_kv_avail_now - pool_need) : raw_spare;
+                        (ple_host_reserve > 0)
+                            ? raw_spare
+                            : ((res_kv_avail_now >= pool_need) ? (res_kv_avail_now - pool_need)
+                                                               : raw_spare);
                     const std::size_t explicit_spec_spread_reserve =
                         (req.is_max_batch_explicit && extra_explicit_slots > 0 && req.has_drafter)
                             ? std::min<std::size_t>(std::size_t{128} << 20,
