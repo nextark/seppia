@@ -1494,9 +1494,16 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                                         align_down_size(cand_reclaim, k_vmm_gran_bytes) > cand_vmm_oh);
                     const std::size_t eff_free_after_kv =
                         vram::sat_sub(vram::sat_sub(res_kv_avail_now, cand_vmm_oh), upfront_kv_bytes);
+                    // PLE-world covered-gate immunity: when the gate COVERS the KV-growth need
+                    // and the PLE pin must be fed, the pool-starvation veto must not push the
+                    // plan to the spill path (v0.8.2 semantics: no veto; the spill path's
+                    // unbounded mirror starves the PLE UVA pin). The veto stays for the
+                    // uncovered case (second clause) and for no-PLE worlds (first clause).
+                    const bool ple_covered_immune = ple_host_reserve > 0 && covered_by_elastic;
                     const bool starves_pool =
                         pool_headroom > 0 &&
-                        ((apply_elastic && eff_free_after_kv < pool_headroom) ||
+                        ((apply_elastic && !ple_covered_immune &&
+                          eff_free_after_kv < pool_headroom) ||
                          (is_fixed_ctx && !covered_by_elastic && res_kv_avail_now >= pool_need));
                     if (apply_elastic && !starves_pool) {
                         for (std::size_t idx : cand_indices) {

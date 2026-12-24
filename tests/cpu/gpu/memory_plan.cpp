@@ -1722,6 +1722,104 @@ void test_resident_admission_ple_reserve_starvation_regression() {
     }
 }
 
+// RED-GREEN regression: the live collapse world at POST-PREWARM free VRAM. The ExecStartPre gate
+// admits the lane at free VRAM >= 24000 BEFORE the BLAS prewarm + CUDA context; at probe time the
+// free VRAM has already dropped to ~23.7 GiB. At free=23700 (avail=24800, unit pin budget) the
+// resident admission SUCCEEDS (resident_fit=40) and the resident-elastic gate COVERS the KV-growth
+// need (covered=1, cands=7), but the v0.8.3 starves_pool veto (apply_elastic &&
+// eff_free_after_kv < pool_headroom) fires and vetoes the covered gate -> used_resident_path=false
+// -> spill path -> the mirror fills moe_host_cap to ~15.27 GiB without reserving the PLE -> the
+// PLE starves to mmap/direct (decode collapse). v0.8.2 has NO starves_pool veto and stays
+// resident 40/40 + PLE ram at the same world. The PLE-world covered-gate must be immune to the
+// pool-starvation veto: a COVERED gate plus a PLE pin that must be fed keeps the plan resident.
+// Fixture: identical live-exact world to test_resident_admission_ple_reserve_starvation_regression
+// (real probe slabs, unit pin budget, kv_host disabled) but with the post-prewarm free VRAM.
+void test_starves_pool_veto_ple_covered_gate_immunity() {
+    // Live device: 24 GiB card at the post-prewarm free VRAM (23700 MiB), not the gate's 24128.
+    gpu::DeviceSnapshot dev = make_dev(0, 24, 24, false, false, true);
+    dev.cuda_free_bytes = 23700 * k_mib;
+    dev.facts.mem_bw_gbps = 1008;  // live 4090 (plan_v82.json mem_bw_gbps)
+    const std::array<gpu::DeviceSnapshot, 1> devs{dev};
+
+    gpu::ModelFootprint fp{};
+    fp.static_dense_bytes = 1858 * k_mib;
+    fp.lm_head_bytes = 515 * k_mib;
+    fp.pruned_unembed_bytes = 267 * k_mib;
+    fp.drafter_bytes = 566 * k_mib;
+    fp.embed_bytes = 333 * k_mib;
+    fp.aux_mmap_bytes = 11520258048;  // real PLE embedding size for this model
+    fp.decode_scratch_bytes = 103 * k_mib;
+    fp.prefill_peak_bytes = 224 * k_mib;
+    fp.graph_overhead_bytes = 32 * k_mib;
+    fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
+    fp.bytes_per_slot_state = 66 * k_mib;
+    fp.has_slot_checkpoints = true;
+    fp.bytes_per_checkpoint = 66 * k_mib;
+    fp.supports_nvme_experts = false;
+    fp.supports_mmap_experts = false;
+    fp.default_kv_format = kv::Format::fp8;
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        fp.kv_fallback[i] = kv::Format::fp8;
+    }
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 171520, 0, 80 * k_mib};
+    fp.moe_layers.reserve(40);
+    for (int l = 0; l < 40; ++l) {
+        // Real per-layer slab pattern from the live probe (capture DUMP): layers 0-7 q4_k,
+        // 8-31 mixed, 32-39 q5_k.
+        const std::size_t slab = l < 8 ? 1835008 : (l < 32 ? 1900544 : 2301952);
+        fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+            .layer = l,
+            .experts = 256,
+            .top_k = 8,
+            .expert_slab_bytes = slab,
+            .size_class_id = 0,
+        });
+    }
+
+    gpu::PlanRequest req{};
+    req.kv_format = kv::Format::fp8;
+    req.is_kv_format_explicit = true;
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+    req.kv_grow = true;
+    req.is_embed_host = true;
+    req.vision_mode = gpu::VisionMode::resident;  // the unit runs `--vision on`
+    req.is_vision_explicit = true;
+    req.has_drafter = true;
+    req.max_decode_m = 8;
+    req.ple_io = PleIoPreference::auto_pick;
+    req.kv_host_mode = tier::HostMode::disabled;  // --kv-host-budget off
+    req.max_batch_slots = 64;
+    req.is_max_batch_explicit = false;
+
+    // Host: the unit's 25 GiB cgroup world with the live pin limit/headroom at healthy avail.
+    gpu::HostSnapshot host = make_host(25, 0, false);
+    host.mem.available_bytes = 24800 * k_mib;
+    host.mem.commit_available_bytes = 24800 * k_mib;
+    host.pin_limit_bytes = 22528 * k_mib;
+    host.has_pin_limit_override = true;
+    host.pin_headroom_bytes = 1600 * k_mib;
+
+    const auto plan = gpu::plan_memory(devs, host, fp, req);
+    assert_plan_conservation(plan, devs, fp);
+    // v0.8.2-parity resident invariant at the post-prewarm world: the covered gate stays resident.
+    SEPPIA_TEST_CHECK(plan.is_feasible);
+    SEPPIA_TEST_CHECK(!plan.has_spilled_experts);
+    for (std::size_t i = 0; i < plan.expert_layers.size(); ++i) {
+        SEPPIA_TEST_EQ(plan.expert_layers[i].primary_vram_slots, fp.moe_layers[i].experts);
+    }
+    SEPPIA_TEST_EQ(plan.fitted_ctx_tokens, 262144);
+    // The PLE keeps its full host-resident (UVA-pinned) budget - the veto must not starve it.
+    SEPPIA_TEST_EQ(plan.resolved_ple_io, PleIoPreference::ram);
+    SEPPIA_TEST_EQ(plan.ple_host_ram_bytes, fp.aux_mmap_bytes);
+    // The mirror set stays the minimum-cover set (bounded), not a full spread.
+    int host_backed = 0;
+    for (const auto& lp : plan.expert_layers) {
+        if (lp.is_elastic) ++host_backed;
+    }
+    SEPPIA_TEST_CHECK(host_backed <= 10);
+    SEPPIA_TEST_CHECK(plan.expert_ram_bytes < 5 * k_gib);
+}
+
 void test_external_drafter_path_probing() {
     test::TempDir tmp("seppia_ext_drafter_plan");
     const auto q4_gguf = tmp.child("qwen4_meta.gguf");
@@ -3678,6 +3776,7 @@ int main() {
         test_elastic_moe_mirror_ple_starvation_regression();
         test_resident_fail_bounded_elastic_ple_coresident();
         test_resident_admission_ple_reserve_starvation_regression();
+        test_starves_pool_veto_ple_covered_gate_immunity();
         test_probe_vision_charge_explicit_only();
         test_probe_to_plan_auto_vision_no_charge();
         test_external_drafter_path_probing();
