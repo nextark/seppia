@@ -1595,6 +1595,133 @@ void test_resident_fail_bounded_elastic_ple_coresident() {
     SEPPIA_TEST_CHECK(host_backed <= 12);
 }
 
+// RED-GREEN regression: co-resident PLE starvation on the live unit geometry. The unit runs
+// qwen4-35B-A3B (40 MoE layers x 256 experts, mixed q4_k/q5_k slabs) on a 24 GiB 4090 with
+// ~23.6 GiB free VRAM, basalt co-resident on a 25 GiB-cgroup host (MemoryMax=25G), pin limit
+// 22528 MiB (SEPPIA_HOST_PIN_LIMIT_MB) and 1600 MiB pin headroom. With the host-KV tier
+// disabled (--kv-host-budget off) and a fixed 262144 ctx + kv_grow, the PR3 gate-cap
+// subtraction (ple_host_reserve vs moe_host_cap) zeroed the resident-elastic gate at low
+// co-resident RAM (sat_sub floors at 0), collapsing the plan to full spill and starving the
+// PLE UVA pin to mmap. The v0.8.2-parity gate (no PLE subtraction; minimum-cover break) must
+// keep every layer resident with a bounded mirror set at every co-resident RAM level.
+// Fixture constants: Step-0 live capture (/tmp/opencode/step0-capture/capture-summary.md):
+// real probe footprint on the live GGUF + boot markers (journal free_vram_mb=24128,
+// headroom 1600.0 MiB, SEPPIA_HOST_PIN_LIMIT_MB=22528). The probe's expert slabs VARY per
+// layer (8x q4_k, 24x mixed, 8x q5_k) — the uniform-slab approximation does NOT reproduce
+// the collapse. Anchors verified against both planners: 9523/16384 MiB host-available are
+// the collapse (RED) points; 19504/20480 MiB are the healthy (GREEN) points (the PLE ram
+// boundary in this fixture is 19504 MiB: aux 10.73 GiB + headroom 1600 MiB must fit the
+// remaining pin budget after the mirror).
+void test_resident_admission_ple_reserve_starvation_regression() {
+    // Live device: 24 GiB card, the ExecStartPre gate's 24128 MiB free (not a whole-GiB value).
+    gpu::DeviceSnapshot dev = make_dev(0, 24, 24, false, false, true);
+    dev.cuda_free_bytes = 24128 * k_mib;
+    dev.facts.mem_bw_gbps = 1008;  // live 4090 (plan_v82.json mem_bw_gbps)
+    const std::array<gpu::DeviceSnapshot, 1> devs{dev};
+
+    gpu::ModelFootprint fp{};
+    fp.static_dense_bytes = 1858 * k_mib;
+    fp.lm_head_bytes = 515 * k_mib;
+    fp.pruned_unembed_bytes = 267 * k_mib;
+    fp.drafter_bytes = 566 * k_mib;
+    fp.embed_bytes = 333 * k_mib;
+    fp.aux_mmap_bytes = 11520258048;  // real PLE embedding size for this model
+    fp.decode_scratch_bytes = 103 * k_mib;
+    fp.prefill_peak_bytes = 224 * k_mib;
+    fp.graph_overhead_bytes = 32 * k_mib;
+    fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
+    fp.bytes_per_slot_state = 66 * k_mib;
+    fp.has_slot_checkpoints = true;
+    fp.bytes_per_checkpoint = 66 * k_mib;
+    fp.supports_nvme_experts = false;
+    fp.supports_mmap_experts = false;
+    fp.default_kv_format = kv::Format::fp8;
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        fp.kv_fallback[i] = kv::Format::fp8;
+    }
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 171520, 0, 80 * k_mib};
+    fp.moe_layers.reserve(40);
+    for (int l = 0; l < 40; ++l) {
+        // Real per-layer slab pattern from the live probe (capture DUMP): layers 0-7 q4_k,
+        // 8-31 mixed, 32-39 q5_k.
+        const std::size_t slab = l < 8 ? 1835008 : (l < 32 ? 1900544 : 2301952);
+        fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+            .layer = l,
+            .experts = 256,
+            .top_k = 8,
+            .expert_slab_bytes = slab,
+            .size_class_id = 0,
+        });
+    }
+
+    gpu::PlanRequest req{};
+    req.kv_format = kv::Format::fp8;
+    req.is_kv_format_explicit = true;
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+    req.kv_grow = true;
+    req.is_embed_host = true;
+    req.vision_mode = gpu::VisionMode::resident;  // the unit runs `--vision on`
+    req.is_vision_explicit = true;
+    req.has_drafter = true;
+    req.max_decode_m = 8;
+    req.ple_io = PleIoPreference::auto_pick;
+    req.kv_host_mode = tier::HostMode::disabled;  // --kv-host-budget off
+    req.max_batch_slots = 64;
+    req.is_max_batch_explicit = false;
+
+    // Host: the unit's 25 GiB cgroup world with the live pin limit/headroom; available RAM is
+    // the co-resident variable (basalt footprint).
+    auto make_live_host = [](std::size_t avail_mib) {
+        gpu::HostSnapshot h = make_host(25, 0, false);
+        h.mem.available_bytes = avail_mib * k_mib;
+        h.mem.commit_available_bytes = avail_mib * k_mib;
+        h.pin_limit_bytes = 22528 * k_mib;
+        h.has_pin_limit_override = true;
+        h.pin_headroom_bytes = 1600 * k_mib;
+        return h;
+    };
+
+    struct Case {
+        std::size_t avail_mib;
+        bool expect_ple_ram;
+    };
+    const std::array<Case, 4> cases{{
+        {9523, false},   // collapse boot: basalt-heavy co-residency (RED anchor pre-fix)
+        {16384, false},  // mid co-residency (RED anchor pre-fix)
+        {19504, true},   // healthy-boot class: PLE ram boundary in this fixture
+        {20480, true},   // healthy boot (PLE io=ram 10.73 GiB in the journal)
+    }};
+
+    for (const Case& c : cases) {
+        const gpu::HostSnapshot host = make_live_host(c.avail_mib);
+        const auto plan = gpu::plan_memory(devs, host, fp, req);
+        assert_plan_conservation(plan, devs, fp);
+        SEPPIA_TEST_CHECK(plan.is_feasible);
+        // v0.8.2-parity admission: every MoE layer stays resident in VRAM.
+        SEPPIA_TEST_CHECK(!plan.has_spilled_experts);
+        for (std::size_t i = 0; i < plan.expert_layers.size(); ++i) {
+            SEPPIA_TEST_EQ(plan.expert_layers[i].primary_vram_slots, fp.moe_layers[i].experts);
+        }
+        SEPPIA_TEST_EQ(plan.fitted_ctx_tokens, 262144);
+        // The mirror set is the minimum-cover set: bounded, not a full spread.
+        int host_backed = 0;
+        for (const auto& lp : plan.expert_layers) {
+            if (lp.is_elastic) ++host_backed;
+        }
+        SEPPIA_TEST_CHECK(host_backed <= 10);
+        SEPPIA_TEST_CHECK(plan.expert_ram_bytes < 5 * k_gib);
+        if (c.expect_ple_ram) {
+            SEPPIA_TEST_EQ(plan.resolved_ple_io, PleIoPreference::ram);
+            SEPPIA_TEST_EQ(plan.ple_host_ram_bytes, fp.aux_mmap_bytes);
+        } else {
+            // Below the PLE ram boundary the mirror + PLE cannot both fit the pin budget; the
+            // PLE resolves to mmap (no host-RAM charge) while the plan stays resident.
+            SEPPIA_TEST_EQ(plan.resolved_ple_io, PleIoPreference::mmap);
+            SEPPIA_TEST_EQ(plan.ple_host_ram_bytes, std::size_t{0});
+        }
+    }
+}
+
 void test_external_drafter_path_probing() {
     test::TempDir tmp("seppia_ext_drafter_plan");
     const auto q4_gguf = tmp.child("qwen4_meta.gguf");
@@ -3550,6 +3677,7 @@ int main() {
         test_fixed_ctx_moe_ple_host_starvation_regression();
         test_elastic_moe_mirror_ple_starvation_regression();
         test_resident_fail_bounded_elastic_ple_coresident();
+        test_resident_admission_ple_reserve_starvation_regression();
         test_probe_vision_charge_explicit_only();
         test_probe_to_plan_auto_vision_no_charge();
         test_external_drafter_path_probing();

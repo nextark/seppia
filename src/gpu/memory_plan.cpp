@@ -1403,9 +1403,14 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         if (need_full_kv_with_oh > res_kv_after_pool) {
             if (used_resident_path) {
                 bool covered_by_elastic = false;
+                // v0.8.2-parity gate: the PLE pin is reserved downstream against rem_pin_cap
+                // (PR3 hunk B), and the mirror is bounded in the PLE world by the
+                // minimum-cover break below (which fires only when ple_host_reserve > 0;
+                // no-PLE worlds keep the #483 full spread). Subtracting the PLE from
+                // the gate cap zeroed the gate at low co-resident RAM (sat_sub floors
+                // at 0), collapsing the plan to full spill.
                 const std::size_t elastic_host_cap =
-                    vram::sat_sub(vram::sat_sub(moe_host_cap, elastic_kv_host_reserve),
-                                  ple_host_reserve);
+                    vram::sat_sub(moe_host_cap, elastic_kv_host_reserve);
                 if (!primary.is_unified_memory && elastic_host_cap > 0) {
                     const std::size_t layer_vmm_oh = spilled_layer_vmm_overhead_bytes(fp);
                     std::vector<std::size_t> cand_indices;
@@ -1474,6 +1479,13 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                         const std::size_t eff_reclaim = align_down_size(cand_reclaim, k_vmm_gran_bytes);
                         if (vram::sat_add(eff_kv_now, eff_reclaim) >= need_full_kv_with_oh) {
                             covered_by_elastic = true;
+                            if (ple_host_reserve > 0) {
+                                // PLE world: bound the mirror at the minimum-cover set so the PLE pin
+                                // fits the host budget (v0.8.2 bounding semantics; PR3's cap
+                                // subtraction was the wrong instrument — it zeroed the gate at low RAM).
+                                break;
+                            }
+                            // no-PLE world: continue the #483 full spread (el==40 contracts).
                         }
                     }
                     const bool apply_elastic =
