@@ -1439,6 +1439,19 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             drop_reuse_match();
         }
         if (!fits(ks.reserved_max_pages, min_headroom)) {
+            // Last resort, idle only: the pool can be saturated by
+            // resident checkpoint leaves while the reserved pool still
+            // fits this prompt, and a disjoint prompt (no prefix match)
+            // skips every eviction pass below. Evicting unpinned cached
+            // leaves costs one cold prefill for the evicted branch, not
+            // a hard refusal. (kv_state_.evict_cached_above already
+            // quiesces reclaim; no separate flush is needed here.)
+            if (ks.active_slots == 0 && ks.cached_unpinned_pages > 0) {
+                (void)kv_state_.evict_cached_above(0);
+                ks = kv_pool_.stats();
+            }
+        }
+        if (!fits(ks.reserved_max_pages, min_headroom)) {
             if (ks.active_slots) return false;
             throw make_capacity_error("");
         }
@@ -1498,6 +1511,15 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
                     grow_err = std::current_exception();
                 }
                 ks = kv_pool_.stats();
+            }
+            if (!fits(ks.mapped_pages, min_headroom)) {
+                // Same last resort as above, after the growth retry: a
+                // disjoint prompt never reaches the eviction pass above,
+                // so reclaim unpinned cached leaves before refusing.
+                if (ks.active_slots == 0 && ks.cached_unpinned_pages > 0) {
+                    (void)kv_state_.evict_cached_above(0);
+                    ks = kv_pool_.stats();
+                }
             }
             if (!fits(ks.mapped_pages, min_headroom)) {
                 if (ks.active_slots) return false;
